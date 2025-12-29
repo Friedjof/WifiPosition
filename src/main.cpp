@@ -5,6 +5,7 @@
 #include <Wire.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
+#include <time.h>
 
 #define FW_VERSION "0.1.0"
 
@@ -29,15 +30,18 @@
 #define OLED_SDA 5
 #define OLED_SCL 6
 
-const char *kUploadSsid = "39C3-open";
-const char *kUploadPass = "";
+// WiFi Configuration - WPA2-Enterprise (39C3)
+const char *kUploadSsid = "39C3"; // Enterprise SSID
+const char *kUploadUser = "39C3"; // Your username (leave empty for anonymous)
+const char *kUploadPass = "39C3"; // Your EAP password
+
 const char *kServerHost = "151.219.194.63";
 const uint16_t kServerPort = 8001;
 const char *kServerPath = "/measurements";
 const char *kAuthId = "zAn9dfme38fsKSretm9m43njd982jm";
 
 const unsigned long kScanIntervalMs = 10000;
-const unsigned long kConnectTimeoutMs = 10000;
+const unsigned long kConnectTimeoutMs = 20000;
 const int kMaxNetworks = 20;
 
 const size_t kDocCapacity = JSON_OBJECT_SIZE(6)
@@ -47,8 +51,21 @@ const size_t kDocCapacity = JSON_OBJECT_SIZE(6)
                             + 256;
 
 String gDeviceId;
-Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
+Adafruit_SSD1306 *display = nullptr;  // Pointer instead of object
 int gLastHttpCode = 0;
+
+// Display timing
+unsigned long gDisplayStateStart = 0;
+const unsigned long DISPLAY_SCAN_RESULT_TIME = 2000;
+const unsigned long DISPLAY_CONNECT_TIME = 500;
+const unsigned long DISPLAY_SUCCESS_TIME = 3000;
+const unsigned long DISPLAY_ERROR_TIME = 3000;
+
+// NTP Configuration
+const char* ntpServer = "pool.ntp.org";
+const long gmtOffset_sec = 3600;      // CET (UTC+1)
+const int daylightOffset_sec = 0;     // No DST during 39C3 (December)
+bool gTimeIsSynced = false;
 
 const char *authModeToString(wifi_auth_mode_t mode) {
   switch (mode) {
@@ -106,117 +123,209 @@ void scanI2C() {
   Serial.println("=== I2C SCANNER END ===\n");
 }
 
-bool connectToUploadWifi() {
-  WiFi.begin(kUploadSsid, kUploadPass);
-  unsigned long start = millis();
-  while (WiFi.status() != WL_CONNECTED && (millis() - start) < kConnectTimeoutMs) {
-    delay(200);
+void syncTime() {
+  Serial.print("Syncing time from NTP...");
+  configTime(gmtOffset_sec, daylightOffset_sec, ntpServer);
+
+  struct tm timeinfo;
+  int attempts = 0;
+  while (!getLocalTime(&timeinfo) && attempts < 10) {
+    Serial.print(".");
+    unsigned long wait = millis();
+    while (millis() - wait < 500) yield();
+    attempts++;
   }
-  return WiFi.status() == WL_CONNECTED;
+
+  if (attempts < 10) {
+    Serial.println(" OK!");
+    Serial.printf("Current time: %04d-%02d-%02d %02d:%02d:%02d\n",
+                  timeinfo.tm_year + 1900, timeinfo.tm_mon + 1, timeinfo.tm_mday,
+                  timeinfo.tm_hour, timeinfo.tm_min, timeinfo.tm_sec);
+    gTimeIsSynced = true;
+  } else {
+    Serial.println(" Failed!");
+    gTimeIsSynced = false;
+  }
+}
+
+time_t getCurrentTimestamp() {
+  if (!gTimeIsSynced) {
+    return 0;  // Return 0 if time not synced
+  }
+  time_t now;
+  time(&now);
+  return now;
+}
+
+bool connectToUploadWifi() {
+  Serial.printf("Connecting to %s", kUploadSsid);
+
+  // Check if WPA2-Enterprise or Open/WPA2-PSK
+  if (strlen(kUploadUser) > 0 || strlen(kUploadPass) > 0) {
+    // WPA2-Enterprise (PEAP/TTLS)
+    Serial.println(" (WPA2-Enterprise)");
+    WiFi.begin(kUploadSsid, WPA2_AUTH_PEAP, kUploadUser, kUploadUser, kUploadPass);
+  } else {
+    // Open WiFi or WPA2-PSK
+    Serial.println(" (Open/PSK)");
+    WiFi.begin(kUploadSsid, kUploadPass);
+  }
+
+  unsigned long start = millis();
+  unsigned long lastDot = millis();
+  while (WiFi.status() != WL_CONNECTED && (millis() - start) < kConnectTimeoutMs) {
+    if (millis() - lastDot >= 500) {
+      Serial.print(".");
+      lastDot = millis();
+    }
+    yield();  // Let ESP32 handle background tasks
+  }
+
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println(" Connected!");
+    // Sync time after successful WiFi connection
+    syncTime();
+    return true;
+  } else {
+    Serial.println(" Failed!");
+    return false;
+  }
 }
 
 bool gDisplayAvailable = false;
 
 void displayClear() {
-  if (!gDisplayAvailable) return;
-  display.clearDisplay();
-  display.setCursor(0, 0);
+  if (!gDisplayAvailable || !display) return;
+  display->clearDisplay();
+}
+
+void printCentered(const char* text, int y) {
+  if (!display) return;
+  int16_t x1, y1;
+  uint16_t w, h;
+  display->getTextBounds(text, 0, 0, &x1, &y1, &w, &h);
+  int x = (SCREEN_WIDTH - w) / 2;
+  display->setCursor(x, y);
+  display->print(text);
+}
+
+void printCentered(const String& text, int y) {
+  printCentered(text.c_str(), y);
 }
 
 void showScanScreen(int networkCount = -1) {
   Serial.printf("[DISPLAY] showScanScreen(%d)\n", networkCount);
-  if (!gDisplayAvailable) {
+  if (!gDisplayAvailable || !display) {
     Serial.println("[DISPLAY] Display not available, skipping");
     return;
   }
 
   displayClear();
-  display.println("SCAN");
+
   if (networkCount >= 0) {
-    display.print("N:");
-    display.println(networkCount);
+    printCentered("SCAN", 8);
+    char buf[16];
+    snprintf(buf, sizeof(buf), "N:%d", networkCount);
+    printCentered(buf, 20);
   } else {
-    display.println("...");
+    printCentered("SCAN", 12);
   }
-  display.display();
+
+  display->display();
   Serial.println("[DISPLAY] Screen updated");
 }
 
 void showConnectScreen() {
   Serial.println("[DISPLAY] showConnectScreen()");
-  if (!gDisplayAvailable) return;
+  if (!gDisplayAvailable || !display) return;
 
   displayClear();
-  display.println("CONNECT");
-  display.println(kUploadSsid);
-  display.display();
+  printCentered("CONNECT", 8);
+  printCentered(kUploadSsid, 20);
+  display->display();
 }
 
 void showUploadScreen(int networkCount, int rssi) {
   Serial.printf("[DISPLAY] showUploadScreen(%d, %d)\n", networkCount, rssi);
-  if (!gDisplayAvailable) return;
+  if (!gDisplayAvailable || !display) return;
 
   displayClear();
-  display.println("SEND");
-  display.print(networkCount);
-  display.println(" APs");
-  display.print(rssi);
-  display.println("dBm");
-  display.display();
+  printCentered("SEND", 4);
+
+  char buf[16];
+  snprintf(buf, sizeof(buf), "%d APs", networkCount);
+  printCentered(buf, 16);
+
+  snprintf(buf, sizeof(buf), "%ddBm", rssi);
+  printCentered(buf, 26);
+
+  display->display();
 }
 
 void showSuccessScreen(int httpCode, int networkCount) {
   Serial.printf("[DISPLAY] showSuccessScreen(%d, %d)\n", httpCode, networkCount);
-  if (!gDisplayAvailable) return;
+  if (!gDisplayAvailable || !display) return;
 
   displayClear();
-  display.print("OK ");
-  display.println(httpCode);
-  display.print(networkCount);
-  display.println(" sent");
-  display.display();
+
+  char buf[16];
+  snprintf(buf, sizeof(buf), "OK %d", httpCode);
+  printCentered(buf, 8);
+
+  snprintf(buf, sizeof(buf), "%d sent", networkCount);
+  printCentered(buf, 20);
+
+  display->display();
 }
 
 void showErrorScreen(const char *type, int code = 0) {
   Serial.printf("[DISPLAY] showErrorScreen(%s, %d)\n", type, code);
-  if (!gDisplayAvailable) return;
+  if (!gDisplayAvailable || !display) return;
 
   displayClear();
-  display.print("ERR");
+
   if (code != 0) {
-    display.print(" ");
-    display.println(code);
+    char buf[16];
+    snprintf(buf, sizeof(buf), "ERR %d", code);
+    printCentered(buf, 8);
   } else {
-    display.println();
+    printCentered("ERROR", 8);
   }
-  display.println(type);
-  display.display();
+
+  printCentered(type, 20);
+  display->display();
 }
 
 void showWaitScreen(int secondsLeft) {
   Serial.printf("[DISPLAY] showWaitScreen(%d)\n", secondsLeft);
-  if (!gDisplayAvailable) return;
+  if (!gDisplayAvailable || !display) return;
 
   displayClear();
-  display.println("WAIT");
-  display.print(secondsLeft);
-  display.println("s");
-  display.display();
+  printCentered("WAIT", 8);
+
+  char buf[16];
+  snprintf(buf, sizeof(buf), "%ds", secondsLeft);
+  printCentered(buf, 20);
+
+  display->display();
 }
 
 void showBootScreen() {
   Serial.println("[DISPLAY] showBootScreen()");
-  if (!gDisplayAvailable) return;
+  if (!gDisplayAvailable || !display) return;
 
   displayClear();
-  display.println("ESP32-C3");
-  display.println("WiFi Scan");
-  display.println(FW_VERSION);
+  printCentered("ESP32-C3", 0);
+  printCentered("WiFi Scan", 10);
+  printCentered(FW_VERSION, 20);
+
   // Show last 8 chars of device ID
   if (gDeviceId.length() > 8) {
-    display.println(gDeviceId.substring(gDeviceId.length() - 8));
+    String shortId = gDeviceId.substring(gDeviceId.length() - 8);
+    printCentered(shortId, 30);
   }
-  display.display();
+
+  display->display();
   Serial.println("[DISPLAY] Boot screen shown");
 }
 
@@ -303,42 +412,55 @@ void setup() {
   Wire.begin(OLED_SDA, OLED_SCL);
   delay(100);
 
-  // Try to initialize display
-  bool initSuccess = display.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR);
+  // Create display object AFTER Wire is initialized
+  display = new Adafruit_SSD1306(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
 
-  if (!initSuccess) {
-    Serial.println("ERROR: SSD1306 init failed!");
-    Serial.println("Trying alternative address 0x3D...");
-    initSuccess = display.begin(SSD1306_SWITCHCAPVCC, 0x3D);
-  }
-
-  if (!initSuccess) {
-    Serial.println("ERROR: Display init failed on both 0x3C and 0x3D!");
-    Serial.println("Check:");
-    Serial.println("  1) Uncomment different SCREEN_WIDTH/HEIGHT above");
-    Serial.println("  2) Try pins 5/6 instead of 8/9");
-    Serial.println("\nContinuing without display...");
+  if (!display) {
+    Serial.println("ERROR: Failed to allocate display object!");
     gDisplayAvailable = false;
   } else {
-    Serial.println("Display initialized successfully!");
-    gDisplayAvailable = true;
+    // Try to initialize display
+    bool initSuccess = display->begin(SSD1306_SWITCHCAPVCC, OLED_ADDR);
 
-    display.clearDisplay();
-    display.setTextColor(SSD1306_WHITE);
-    display.setTextSize(1);
-    display.cp437(true);
+    if (!initSuccess) {
+      Serial.println("ERROR: SSD1306 init failed!");
+      Serial.println("Trying alternative address 0x3D...");
+      initSuccess = display->begin(SSD1306_SWITCHCAPVCC, 0x3D);
+    }
 
-    // Test pattern
-    display.setCursor(0, 0);
-    display.println("INIT OK");
-    display.print(SCREEN_WIDTH);
-    display.print("x");
-    display.println(SCREEN_HEIGHT);
-    display.display();
-    delay(1000);
+    if (!initSuccess) {
+      Serial.println("ERROR: Display init failed on both 0x3C and 0x3D!");
+      Serial.println("Check:");
+      Serial.println("  1) Uncomment different SCREEN_WIDTH/HEIGHT above");
+      Serial.println("  2) Try pins 5/6 or 8/9");
+      Serial.println("\nContinuing without display...");
+      gDisplayAvailable = false;
+      delete display;
+      display = nullptr;
+    } else {
+      Serial.println("Display initialized successfully!");
+      gDisplayAvailable = true;
 
-    showBootScreen();
-    delay(2000);
+      display->clearDisplay();
+      display->setTextColor(SSD1306_WHITE);
+      display->setTextSize(1);
+      display->cp437(true);
+
+      // Test pattern
+      display->setCursor(0, 0);
+      display->println("INIT OK");
+      display->print(SCREEN_WIDTH);
+      display->print("x");
+      display->println(SCREEN_HEIGHT);
+      display->display();
+
+      unsigned long wait = millis();
+      while (millis() - wait < 1000) yield();
+
+      showBootScreen();
+      wait = millis();
+      while (millis() - wait < 2000) yield();
+    }
   }
 
   // === WiFi setup ===
@@ -357,26 +479,42 @@ void loop() {
   showScanScreen();
   Serial.println("Scanning for WiFi networks...");
   int networkCount = WiFi.scanNetworks();
-  unsigned long scanTs = millis();
+  time_t scanTs = getCurrentTimestamp();  // Get real timestamp instead of millis()
 
   if (networkCount < 0) {
     Serial.println("Scan failed.");
     showErrorScreen("SCAN");
     WiFi.scanDelete();
-    delay(kScanIntervalMs);
+
+    // Show error then wait for scan interval
+    gDisplayStateStart = millis();
+    while (millis() - gDisplayStateStart < kScanIntervalMs) {
+      yield();
+    }
     return;
   }
 
   Serial.printf("Found %d network(s).\n", networkCount);
   showScanScreen(networkCount);
-  delay(500);
+
+  // Wait for scan result display
+  gDisplayStateStart = millis();
+  while (millis() - gDisplayStateStart < DISPLAY_SCAN_RESULT_TIME) {
+    yield();
+  }
 
   DynamicJsonDocument doc(kDocCapacity);
   doc["device_id"] = gDeviceId;
-  doc["scan_ts"] = (uint64_t)scanTs;
+  doc["scan_ts"] = (scanTs > 0) ? (uint64_t)scanTs : (uint64_t)(millis() / 1000);  // Use NTP time or fallback to millis
   doc["auth_id"] = kAuthId;
   doc["fw"] = FW_VERSION;
   doc["ap_connected"] = "";
+
+  if (scanTs > 0) {
+    Serial.printf("Using NTP timestamp: %lld\n", (uint64_t)scanTs);
+  } else {
+    Serial.println("WARNING: Using millis() fallback (NTP not synced)");
+  }
 
   JsonArray networks = doc.createNestedArray("networks");
   int count = min(networkCount, kMaxNetworks);
@@ -392,12 +530,25 @@ void loop() {
 
   // Show connecting screen
   showConnectScreen();
+
+  // Wait before connecting
+  gDisplayStateStart = millis();
+  while (millis() - gDisplayStateStart < DISPLAY_CONNECT_TIME) {
+    yield();
+  }
+
   bool connected = connectToUploadWifi();
   if (!connected) {
     Serial.println("Upload WiFi connection failed.");
     showErrorScreen("WiFi");
+
+    // Show error then wait for scan interval
+    gDisplayStateStart = millis();
+    while (millis() - gDisplayStateStart < kScanIntervalMs) {
+      yield();
+    }
+
     WiFi.disconnect(true);
-    delay(kScanIntervalMs);
     return;
   }
 
@@ -414,7 +565,10 @@ void loop() {
   for (int attempt = 1; attempt <= maxRetries; attempt++) {
     if (attempt > 1) {
       Serial.printf("Retry %d/%d...\n", attempt, maxRetries);
-      delay(1000);  // Wait 1s before retry
+      unsigned long retryWait = millis();
+      while (millis() - retryWait < 1000) {
+        yield();
+      }
     }
 
     ok = postPayload(payload);
@@ -439,19 +593,38 @@ void loop() {
     Serial.printf("Upload failed after %d attempts.\n", maxRetries);
     showErrorScreen("Upload", gLastHttpCode);
     WiFi.disconnect(true);
-    delay(kScanIntervalMs);
+
+    // Show error then wait for scan interval
+    gDisplayStateStart = millis();
+    while (millis() - gDisplayStateStart < kScanIntervalMs) {
+      yield();
+    }
     return;
   }
 
   // Show success screen
   showSuccessScreen(gLastHttpCode, count);
-  delay(1500);
+
+  // Wait to show success
+  gDisplayStateStart = millis();
+  while (millis() - gDisplayStateStart < DISPLAY_SUCCESS_TIME) {
+    yield();
+  }
 
   WiFi.disconnect(true);
 
   // Show wait screen with countdown
-  for (int i = kScanIntervalMs / 1000; i > 0; i--) {
-    showWaitScreen(i);
-    delay(1000);
+  unsigned long waitStart = millis();
+  unsigned long lastUpdate = 0;
+  while (millis() - waitStart < kScanIntervalMs) {
+    unsigned long remaining = kScanIntervalMs - (millis() - waitStart);
+    int secondsLeft = (remaining + 999) / 1000;  // Round up
+
+    // Update display every second
+    if (millis() - lastUpdate >= 1000 || lastUpdate == 0) {
+      showWaitScreen(secondsLeft);
+      lastUpdate = millis();
+    }
+    yield();
   }
 }
