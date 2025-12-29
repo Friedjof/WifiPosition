@@ -1,0 +1,229 @@
+openapi: 3.0.0
+info:
+  title: WiFi Position Backend
+  version: 1.0.0
+  description: API for WiFi positioning and measurement tracking.
+
+servers:
+  - url: http://151.219.3.150:8001
+
+components:
+  schemas:
+    AccessPointBase:
+      type: object
+      properties:
+        ssid:
+          type: string
+          nullable: true
+        bssid:
+          type: string
+        rssi:
+          type: integer
+          minimum: -120
+          maximum: 0
+        channel:
+          type: integer
+          minimum: 1
+          maximum: 165
+        auth:
+          type: string
+      required:
+        - bssid
+        - rssi
+        - channel
+        - auth
+
+    AccessPointCreate:
+      allOf:
+        - $ref: '#/components/schemas/AccessPointBase'
+
+    AccessPoint:
+      allOf:
+        - $ref: '#/components/schemas/AccessPointBase'
+        - type: object
+          properties:
+            id:
+              type: integer
+            measurement_id:
+              type: integer
+          required:
+            - id
+            - measurement_id
+
+    MeasurementBase:
+      type: object
+      properties:
+        device_id:
+          type: string
+        scan_ts:
+          type: integer
+          format: int64
+          description: Timestamp in milliseconds since device boot
+        fw:
+          type: string
+          description: Firmware version
+        ap_connected:
+          type: string
+          description: SSID of the connected access point
+      required:
+        - device_id
+        - scan_ts
+        - fw
+        - ap_connected
+
+    MeasurementCreate:
+      allOf:
+        - $ref: '#/components/schemas/MeasurementBase'
+        - type: object
+          properties:
+            auth_id:
+              type: string
+              description: Authentication token sent in request body
+            networks:
+              type: array
+              items:
+                $ref: '#/components/schemas/AccessPointCreate'
+              description: List of detected WiFi networks
+          required:
+            - auth_id
+            - networks
+
+    Measurement:
+      allOf:
+        - $ref: '#/components/schemas/MeasurementBase'
+        - type: object
+          properties:
+            id:
+              type: integer
+            pos_x:
+              type: number
+            pos_y:
+              type: number
+            pos_z:
+              type: number
+          required:
+            - id
+
+    ErrorResponse:
+      type: object
+      properties:
+        status:
+          type: string
+          enum: [error]
+        error:
+          type: string
+        errors:
+          type: array
+          items:
+            type: string
+      required:
+        - status
+
+    SuccessResponse:
+      type: object
+      properties:
+        status:
+          type: string
+          enum: [ok]
+        received:
+          type: integer
+          description: Number of networks received
+      required:
+        - status
+        - received
+
+paths:
+  /devices:
+    post:
+      summary: Submit WiFi scan measurement
+      description: |
+        Receives WiFi network scan data from ESP32 devices.
+        The auth_id must match the server's configured authentication token.
+      operationId: createMeasurement
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MeasurementCreate'
+            example:
+              device_id: "esp32c3-12345678"
+              scan_ts: 1234567890
+              auth_id: "zAn9dfme38fsKSretm9m43njd982jm"
+              fw: "0.1.0"
+              ap_connected: "39C3-open"
+              networks:
+                - ssid: "ExampleNetwork"
+                  bssid: "AA:BB:CC:DD:EE:FF"
+                  rssi: -45
+                  channel: 6
+                  auth: "WPA2_PSK"
+                - ssid: null
+                  bssid: "11:22:33:44:55:66"
+                  rssi: -67
+                  channel: 11
+                  auth: "OPEN"
+      responses:
+        '200':
+          description: Measurement successfully received
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessResponse'
+              example:
+                status: "ok"
+                received: 20
+        '400':
+          description: Bad request (empty body or invalid JSON)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                empty_body:
+                  value:
+                    status: "error"
+                    error: "empty_body"
+                invalid_json:
+                  value:
+                    status: "error"
+                    error: "invalid_json"
+        '401':
+          description: Unauthorized (invalid auth_id)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                status: "error"
+                error: "unauthorized"
+        '422':
+          description: Validation errors
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                status: "error"
+                errors:
+                  - "device_id is required"
+                  - "networks must be a list"
+
+  /health:
+    get:
+      summary: Health check endpoint
+      description: Returns server health status
+      operationId: healthCheck
+      responses:
+        '200':
+          description: Server is healthy
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    enum: [ok]
+              example:
+                status: "ok"
